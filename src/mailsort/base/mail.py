@@ -415,13 +415,23 @@ class AbstractMailBox(ABC):
         moved_lst = []
         for prediction in tqdm(iterable=prediction_lst, desc="Move emails"):
             label_add = prediction.recommended_folder
-            if label_add is not None and label_add != label_existing:
-                self._modify_message_labels(
-                    message_id=prediction.message_id,
-                    label_id_remove_lst=[label_existing],
-                    label_id_add_lst=[label_add],
-                )
-                moved_lst.append((prediction.message_id, label_add))
+            if label_add is None:
+                continue
+            # Compare and pass label *ids* on both sides. _label_dict maps a folder's display
+            # name to the backend's label id; on a backend where the two differ (e.g. Gmail)
+            # comparing a display name against an id would never match, so a message already
+            # sitting in its recommended folder would look like it still needed moving. The add
+            # side is translated too, so _modify_message_labels() receives an id, per its
+            # contract (on IMAP, where the id is the folder name, this is a no-op).
+            label_id_add = self._label_dict.get(label_add, label_add)
+            if label_id_add == label_existing:
+                continue
+            self._modify_message_labels(
+                message_id=prediction.message_id,
+                label_id_remove_lst=[label_existing],
+                label_id_add_lst=[label_id_add],
+            )
+            moved_lst.append((prediction.message_id, label_add))
         return moved_lst
 
     def _store_emails_in_database(self, message_id_lst, email_format=None):
