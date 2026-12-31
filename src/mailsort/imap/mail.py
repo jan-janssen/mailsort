@@ -53,6 +53,14 @@ _SKIP_FOLDER_NAMES = frozenset(
     }
 )
 
+# imaplib rejects any single response line longer than 1 MB (imaplib._MAXLINE) with
+# "got more than 1000000 bytes", and "UID SEARCH ALL" answers with one untagged
+# "* SEARCH <uid> <uid> ..." line covering the entire folder - which passes 1 MB at
+# roughly 140k messages, a size ordinary archive folders reach. Folders are therefore
+# searched in UID ranges; at about 8 bytes per UID, a chunk of this size keeps the
+# largest possible response around 400 kB, comfortably below the limit.
+_UID_SEARCH_CHUNK_SIZE = 50_000
+
 
 def _decode_imap_bytes(value):
     """
@@ -210,12 +218,50 @@ class ImapMailBase(AbstractMailBox):
         status, _ = self._service.select(f'"{folder}"')
         if status != "OK":
             return []
-        status, data = self._service.uid("search", None, "ALL")
-        if status != "OK" or data[0] is None:
-            return []
+        uid_lst = []
+        for search_args in self._uid_search_arguments():
+            status, data = self._service.uid("search", None, *search_args)
+            if status != "OK" or not data or data[0] is None:
+                return []
+            uid_lst.extend(
+                uid.decode() if isinstance(uid, bytes) else uid
+                for uid in data[0].split()
+            )
+        return uid_lst
+
+    def _uid_search_arguments(self):
+        """
+        Search arguments which together return every UID in the selected folder.
+
+        A single "UID SEARCH ALL" is answered with one untagged "* SEARCH <uid> <uid> ..."
+        line containing the whole folder, so the folder is searched in UID ranges instead -
+        see _UID_SEARCH_CHUNK_SIZE. UIDs above UIDNEXT cannot exist, so the ranges need no
+        open-ended final chunk. Servers which do not report UIDNEXT in the SELECT response
+        fall back to the single unrestricted search, the previous behaviour.
+
+        Returns:
+            list: argument tuples passed to imaplib's uid() after ("search", None)
+        """
+        uid_next = self._uidnext()
+        if uid_next is None:
+            return [("ALL",)]
         return [
-            uid.decode() if isinstance(uid, bytes) else uid for uid in data[0].split()
+            ("UID", f"{start}:{min(start + _UID_SEARCH_CHUNK_SIZE, uid_next) - 1}")
+            for start in range(1, uid_next, _UID_SEARCH_CHUNK_SIZE)
         ]
+
+    def _uidnext(self):
+        """
+        UIDNEXT reported by the last SELECT, or None if the server did not send one.
+
+        imaplib collects the untagged responses of the most recent SELECT in
+        untagged_responses, which is where the "[UIDNEXT n]" response code ends up.
+        """
+        untagged = getattr(self._service, "untagged_responses", None) or {}
+        try:
+            return int(untagged.get("UIDNEXT", [])[0])
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None
 
     def _get_message_detail(self, message_id, email_format=None, metadata_headers=None):
         """

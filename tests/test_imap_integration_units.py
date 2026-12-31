@@ -1,9 +1,9 @@
 import imaplib
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from mailsort.imap.authentication import create_service
-from mailsort.imap.mail import ImapMailBase
+from mailsort.imap.mail import _UID_SEARCH_CHUNK_SIZE, ImapMailBase
 from mailsort.local import Imap
 
 
@@ -59,6 +59,8 @@ class TestImapMailBase(TestCase):
     def _create_mock_service_with_folders(self, folders=None):
         service = MagicMock()
         service.capabilities = ["IMAP4rev1", "MOVE"]
+        # No UIDNEXT by default, so the folder search falls back to a single "ALL" call
+        service.untagged_responses = {}
         if folders is None:
             folders = [
                 b'(\\HasNoChildren) "/" "INBOX"',
@@ -232,6 +234,80 @@ class TestImapMailBase(TestCase):
         result = mail._search_email_on_server(label_lst=["INBOX"])
 
         self.assertEqual(result, [{"id": "INBOX\x1f1"}, {"id": "INBOX\x1f2"}])
+
+    def test_search_folder_splits_large_folders_into_uid_ranges(self):
+        # A single "UID SEARCH ALL" line for a folder this size would exceed imaplib's
+        # 1 MB line limit, which is reported as "got more than 1000000 bytes".
+        service = self._create_mock_service_with_folders()
+        service.select.return_value = ("OK", [b"120000"])
+        service.untagged_responses = {"UIDNEXT": [b"120001"]}
+        service.uid.side_effect = [
+            ("OK", [b"1 2"]),
+            ("OK", [b"50001"]),
+            ("OK", [b"110000 120000"]),
+        ]
+        mail = ImapMailBase(mail_service=service)
+
+        ids = mail._search_email_on_server(label_lst=["INBOX"], only_message_ids=True)
+
+        self.assertEqual(
+            service.uid.call_args_list,
+            [
+                call("search", None, "UID", "1:50000"),
+                call("search", None, "UID", "50001:100000"),
+                call("search", None, "UID", "100001:120000"),
+            ],
+        )
+        self.assertEqual(
+            ids,
+            [
+                "INBOX\x1f1",
+                "INBOX\x1f2",
+                "INBOX\x1f50001",
+                "INBOX\x1f110000",
+                "INBOX\x1f120000",
+            ],
+        )
+
+    def test_search_folder_uses_uid_ranges_which_stay_below_imaplib_line_limit(self):
+        # Guard against a chunk size which would put "UID SEARCH" responses back over
+        # imaplib's limit: even a 10 digit UID plus separator per message must fit.
+        self.assertLess(_UID_SEARCH_CHUNK_SIZE * 11, imaplib._MAXLINE)
+
+    def test_search_folder_skips_search_when_folder_is_empty(self):
+        # UIDNEXT 1 means no UID has been handed out yet, so there is nothing to search.
+        service = self._create_mock_service_with_folders()
+        service.select.return_value = ("OK", [b"0"])
+        service.untagged_responses = {"UIDNEXT": [b"1"]}
+        mail = ImapMailBase(mail_service=service)
+
+        ids = mail._search_email_on_server(label_lst=["INBOX"], only_message_ids=True)
+
+        service.uid.assert_not_called()
+        self.assertEqual(ids, [])
+
+    def test_search_folder_falls_back_to_unrestricted_search_without_uidnext(self):
+        service = self._create_mock_service_with_folders()
+        service.select.return_value = ("OK", [b"1"])
+        service.untagged_responses = {"UIDNEXT": [b"not-a-number"]}
+        service.uid.return_value = ("OK", [b"7"])
+        mail = ImapMailBase(mail_service=service)
+
+        ids = mail._search_email_on_server(label_lst=["INBOX"], only_message_ids=True)
+
+        service.uid.assert_called_once_with("search", None, "ALL")
+        self.assertEqual(ids, ["INBOX\x1f7"])
+
+    def test_search_folder_returns_empty_list_when_a_uid_range_fails(self):
+        service = self._create_mock_service_with_folders()
+        service.select.return_value = ("OK", [b"120000"])
+        service.untagged_responses = {"UIDNEXT": [b"120001"]}
+        service.uid.side_effect = [("OK", [b"1 2"]), ("NO", [b"failed"])]
+        mail = ImapMailBase(mail_service=service)
+
+        ids = mail._search_email_on_server(label_lst=["INBOX"], only_message_ids=True)
+
+        self.assertEqual(ids, [])
 
     def test_search_folder_returns_empty_list_when_select_fails(self):
         service = self._create_mock_service_with_folders()
